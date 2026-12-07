@@ -1,5 +1,11 @@
-# Sobe a aplicação junto com Postgres e Redis:
+# Sobe a aplicação com suas dependências e a stack de observabilidade:
 #   docker compose up --build
+#
+# Endereços (máquina local):
+#   Aplicação  http://localhost:8000
+#   Grafana    http://localhost:3000   (usuário: admin / senha: GRAFANA_ADMIN_PASSWORD)
+#   Prometheus http://localhost:9090
+#
 # Os valores sensíveis vêm do arquivo .env (copie o .env.example) ou de
 # variáveis de ambiente / secrets do pipeline. Nada de senha neste arquivo.
 
@@ -15,6 +21,8 @@ services:
       DATABASE_URL: postgresql://${POSTGRES_USER:-shortener}:${POSTGRES_PASSWORD:?defina POSTGRES_PASSWORD no .env}@db:5432/${POSTGRES_DB:-shortener}
       REDIS_URL: redis://redis:6379/0
       TESTING: "false"
+      # Versão em execução: aparece no dashboard do Grafana
+      APP_VERSION: ${APP_VERSION:-dev}
     depends_on:
       db:
         condition: service_healthy
@@ -46,5 +54,65 @@ services:
       retries: 10
     restart: unless-stopped
 
+  # ---------- Observabilidade ----------
+
+  # Coleta as métricas expostas pela aplicação em /metrics
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=2d
+    volumes:
+      - ./observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "9090:9090"
+    depends_on:
+      - app
+    restart: unless-stopped
+
+  # Dashboards (provisionados automaticamente a partir da pasta observability/)
+  grafana:
+    image: grafana/grafana:11.3.0
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?defina GRAFANA_ADMIN_PASSWORD no .env}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+    volumes:
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/etc/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+      - loki
+    restart: unless-stopped
+
+  # Armazena os logs
+  loki:
+    image: grafana/loki:3.3.2
+    command: -config.file=/etc/loki/local-config.yaml
+    restart: unless-stopped
+
+  # Lê os logs (JSON) dos containers e envia para o Loki
+  alloy:
+    image: grafana/alloy:v1.5.1
+    command:
+      - run
+      - --server.http.listen-addr=0.0.0.0:12345
+      - --storage.path=/var/lib/alloy/data
+      - /etc/alloy/config.alloy
+    volumes:
+      - ./observability/alloy/config.alloy:/etc/alloy/config.alloy:ro
+      # Leitura dos logs dos containers (somente leitura). Ver análise de riscos no README.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    depends_on:
+      - loki
+    restart: unless-stopped
+
 volumes:
   pgdata:
+  prometheus-data:
+  grafana-data:

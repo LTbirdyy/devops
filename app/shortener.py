@@ -1,4 +1,4 @@
-import random
+import secrets
 import string
 
 from sqlalchemy.orm import Session
@@ -10,9 +10,14 @@ ALPHABET = string.ascii_letters + string.digits  # a-z, A-Z, 0-9 (base62)
 
 
 def generate_short_code(length: int = None) -> str:
-    """Gera uma string aleatória em base62 para usar como código curto."""
+    """
+    Gera uma string aleatória em base62 para usar como código curto.
+
+    Usa `secrets` (e não `random`) para que os códigos não sejam previsíveis:
+    o SAST (Bandit, regra B311) apontou isso e evita que alguém enumere links.
+    """
     length = length or settings.SHORT_CODE_LENGTH
-    return "".join(random.choices(ALPHABET, k=length))
+    return "".join(secrets.choice(ALPHABET) for _ in range(length))
 
 
 def create_unique_short_code(db: Session) -> str:
