@@ -23,6 +23,9 @@ class Settings:
     # Tamanho do código curto gerado (ex: abc123)
     SHORT_CODE_LENGTH: int = int(os.getenv("SHORT_CODE_LENGTH", "6"))
 
+    # Versão em execução (o pipeline de CD injeta a tag; aparece no dashboard)
+    APP_VERSION: str = os.getenv("APP_VERSION", "dev")
+
     # Tempo de vida do cache no Redis, em segundos
     CACHE_TTL_SECONDS: int = int(os.getenv("CACHE_TTL_SECONDS", "3600"))
 

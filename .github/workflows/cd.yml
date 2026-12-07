@@ -49,6 +49,15 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest
 
+      # DevSecOps: a imagem só é publicada se passar no scan de vulnerabilidades
+      - name: Buildar a imagem candidata
+        run: docker build -t url-shortener:candidate .
+
+      - name: Trivy - bloqueia a publicação se houver vulnerabilidade HIGH/CRITICAL com correção
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.69.3 image \
+            --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --no-progress url-shortener:candidate
+
       - name: Build e push da imagem
         uses: docker/build-push-action@v6
         with:
@@ -99,6 +108,8 @@ jobs:
           APP_IMAGE: ghcr.io/${{ env.IMAGE_NAME }}:${{ steps.version.outputs.version }}
           # Senha vem do Secrets Management do GitHub, nunca do código
           POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+          GRAFANA_ADMIN_PASSWORD: ${{ secrets.GRAFANA_ADMIN_PASSWORD }}
+          APP_VERSION: ${{ steps.version.outputs.version }}
         run: |
           echo "Implantando $APP_IMAGE"
           docker compose pull app
@@ -127,6 +138,18 @@ jobs:
           echo "Redireciona para: $LOCATION"
           test "$LOCATION" = "https://www.example.com/teste-de-deploy"
 
+      # Em rollback para uma versão antiga (sem /metrics) este passo é só informativo
+      - name: Verificar observabilidade (Prometheus + dashboard do Grafana)
+        continue-on-error: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          GRAFANA_ADMIN_PASSWORD: ${{ secrets.GRAFANA_ADMIN_PASSWORD }}
+        run: |
+          python3 scripts/observability_check.py \
+            --app http://localhost:8000 \
+            --prometheus http://localhost:9090 \
+            --grafana http://localhost:3000 \
+            --summary "$GITHUB_STEP_SUMMARY"
+
       - name: Registrar versão implantada no resumo da execução
         run: |
           {
@@ -141,6 +164,8 @@ jobs:
         env:
           APP_IMAGE: ghcr.io/${{ env.IMAGE_NAME }}:${{ steps.version.outputs.version }}
           POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+          GRAFANA_ADMIN_PASSWORD: ${{ secrets.GRAFANA_ADMIN_PASSWORD }}
+          APP_VERSION: ${{ steps.version.outputs.version }}
         run: |
           docker compose logs --no-color
           echo "::error::Deploy falhou. Faça o rollback: Actions > cd > Run workflow com a última versão estável."
@@ -150,4 +175,6 @@ jobs:
         env:
           APP_IMAGE: ghcr.io/${{ env.IMAGE_NAME }}:${{ steps.version.outputs.version }}
           POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+          GRAFANA_ADMIN_PASSWORD: ${{ secrets.GRAFANA_ADMIN_PASSWORD }}
+          APP_VERSION: ${{ steps.version.outputs.version }}
         run: docker compose down -v

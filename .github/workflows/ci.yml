@@ -1,12 +1,20 @@
 name: build-and-test
 
-# Roda em todo push e em todo Pull Request direcionado à main,
-# conforme exigido na Avaliação A1.
+# Roda em todo push e em todo Pull Request direcionado à main.
+# Etapas de DevSecOps (A3): SAST, scan de dependências, scan de contêiner e de segredos.
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
+
+env:
+  # Versão do Trivy FIXADA de propósito. Em março de 2026 as tags da ação
+  # aquasecurity/trivy-action e as imagens do Trivy a partir da 0.69.4 foram
+  # comprometidas num ataque à cadeia de suprimentos. Por isso não usamos a ação
+  # (tags podem ser reescritas) e rodamos a imagem 0.69.3, que o aviso oficial
+  # (GHSA-69fq-xp46-6x23) indica como não afetada.
+  TRIVY_IMAGE: aquasec/trivy:0.69.3
 
 jobs:
   test:
@@ -52,8 +60,95 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-  # Sobe o docker compose de verdade (app + Postgres + Redis) e testa a aplicação.
-  # Assim dá para validar a orquestração sem precisar do Docker na máquina local.
+  # ---------- DevSecOps ----------
+
+  # SAST: análise estática do código Python (procura padrões inseguros)
+  sast-bandit:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout do código
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalar Bandit
+        run: pip install bandit==1.9.4
+
+      # Falha o pipeline se encontrar QUALQUER achado (qualquer severidade)
+      - name: Bandit (SAST)
+        run: bandit -r app | tee bandit-report.txt
+
+      - name: Guardar relatório
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: relatorio-sast-bandit
+          path: bandit-report.txt
+
+  # Vulnerabilidades conhecidas nas dependências Python
+  dependency-scan:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout do código
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalar pip-audit
+        run: pip install pip-audit==2.10.1
+
+      # Falha o pipeline se alguma dependência (inclusive transitiva) tiver CVE conhecida
+      - name: pip-audit (dependências)
+        run: pip-audit -r requirements.txt | tee pip-audit-report.txt
+
+      - name: Guardar relatório
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: relatorio-dependencias-pip-audit
+          path: pip-audit-report.txt
+
+  # Segredos commitados, más configurações (Dockerfile) e vulnerabilidades na imagem final
+  container-scan:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout do código
+        uses: actions/checkout@v4
+
+      - name: Trivy - segredos e configurações inseguras no repositório
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src "$TRIVY_IMAGE" fs \
+            --scanners secret,misconfig --severity HIGH,CRITICAL \
+            --exit-code 1 --no-progress . | tee trivy-repo-report.txt
+
+      - name: Buildar a imagem para escanear
+        run: docker build -t url-shortener:scan .
+
+      # Só falha para vulnerabilidades HIGH/CRITICAL que JÁ têm correção disponível
+      - name: Trivy - vulnerabilidades na imagem
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock "$TRIVY_IMAGE" image \
+            --severity HIGH,CRITICAL --ignore-unfixed \
+            --exit-code 1 --no-progress url-shortener:scan | tee trivy-image-report.txt
+
+      - name: Guardar relatórios
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: relatorios-trivy
+          path: trivy-*.txt
+
+  # Sobe o docker compose de verdade (app + Postgres + Redis + observabilidade),
+  # testa a aplicação e confere se métricas e dashboard estão funcionando.
   compose-smoke-test:
     runs-on: ubuntu-latest
 
@@ -61,10 +156,12 @@ jobs:
       - name: Checkout do código
         uses: actions/checkout@v4
 
-      - name: Gerar senha aleatória só para este teste
-        run: echo "POSTGRES_PASSWORD=$(openssl rand -hex 16)" >> "$GITHUB_ENV"
+      - name: Gerar senhas aleatórias só para este teste
+        run: |
+          echo "POSTGRES_PASSWORD=$(openssl rand -hex 16)" >> "$GITHUB_ENV"
+          echo "GRAFANA_ADMIN_PASSWORD=$(openssl rand -hex 16)" >> "$GITHUB_ENV"
 
-      - name: Subir app + Postgres + Redis
+      - name: Subir a stack completa
         run: docker compose up -d --build
 
       - name: Aguardar a aplicação ficar saudável
@@ -89,6 +186,14 @@ jobs:
           LOCATION=$(curl -s -o /dev/null -w "%{redirect_url}" "http://localhost:8000/$CODE")
           echo "Redireciona para: $LOCATION"
           test "$LOCATION" = "https://www.example.com/teste-compose"
+
+      - name: Verificar observabilidade (Prometheus + dashboard do Grafana)
+        run: |
+          python3 scripts/observability_check.py \
+            --app http://localhost:8000 \
+            --prometheus http://localhost:9090 \
+            --grafana http://localhost:3000 \
+            --summary "$GITHUB_STEP_SUMMARY"
 
       - name: Logs dos containers (só se algo falhou)
         if: failure()
